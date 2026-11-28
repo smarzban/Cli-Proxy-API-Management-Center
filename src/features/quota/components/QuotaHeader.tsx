@@ -3,27 +3,37 @@ import { IconRefreshCw } from '@/components/ui/icons';
 import { useCountUp } from '@/hooks/motion';
 import styles from './QuotaHeader.module.scss';
 
+export type QuotaViewMode = 'ledger' | 'cards';
+
 export type QuotaHeaderProps = {
   totalCount: number;
   loadedCount: number;
   attentionCount: number;
   refreshing: boolean;
   disableControls: boolean;
+  showEmails: boolean;
+  viewMode: QuotaViewMode;
+  teamRoutingActive: boolean;
+  onToggleShowEmails: () => void;
+  onViewModeChange: (mode: QuotaViewMode) => void;
   onRefreshAll: () => void;
 };
 
-/**
- * 额度页头部：标题领衔 + ▍mono 遥测 meta 行 + 墨色药丸「刷新全部」。
- * 与凭证库头部同语汇（无 eyebrow —— ▍游标挂在 meta 行开头）。
- *
- * 入场：三处 `data-reveal` 交给页面壳的 useRevealGroup 统一编排
- * （标题 0ms → meta 70ms → 动作 140ms → tabs 210ms）。
- */
 export function QuotaHeader(props: QuotaHeaderProps) {
-  const { totalCount, loadedCount, attentionCount, refreshing, disableControls, onRefreshAll } =
-    props;
+  const {
+    totalCount,
+    loadedCount,
+    attentionCount,
+    refreshing,
+    disableControls,
+    showEmails,
+    viewMode,
+    teamRoutingActive,
+    onToggleShowEmails,
+    onViewModeChange,
+    onRefreshAll,
+  } = props;
   const { t } = useTranslation();
-  // 批量结果陆续落地时，「已加载」是页面上唯一滚动的数字
   const displayLoadedCount = useCountUp(loadedCount);
 
   return (
@@ -52,9 +62,45 @@ export function QuotaHeader(props: QuotaHeaderProps) {
               </span>
             </>
           )}
+          {teamRoutingActive && (
+            <>
+              <span className={styles.metaDot} aria-hidden="true">
+                ·
+              </span>
+              <span className={styles.metaRouting}>team-routing active</span>
+            </>
+          )}
         </p>
       </div>
       <div className={styles.actions} data-reveal>
+        <button
+          type="button"
+          className={`${styles.secondaryAction} ${showEmails ? styles.secondaryActionActive : ''}`}
+          onClick={onToggleShowEmails}
+          aria-pressed={showEmails}
+        >
+          {showEmails ? 'Hide emails' : 'Show emails'}
+        </button>
+
+        <div className={styles.modeSwitch} role="group" aria-label="Quota view mode">
+          <button
+            type="button"
+            className={`${styles.modeBtn} ${viewMode === 'ledger' ? styles.modeBtnActive : ''}`}
+            onClick={() => onViewModeChange('ledger')}
+            aria-pressed={viewMode === 'ledger'}
+          >
+            Ledger
+          </button>
+          <button
+            type="button"
+            className={`${styles.modeBtn} ${viewMode === 'cards' ? styles.modeBtnActive : ''}`}
+            onClick={() => onViewModeChange('cards')}
+            aria-pressed={viewMode === 'cards'}
+          >
+            Cards
+          </button>
+        </div>
+
         <button
           type="button"
           className={styles.primaryAction}

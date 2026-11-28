@@ -1,11 +1,6 @@
 /**
- * 额度查询页：提供商 tabs + 统一卡网格。
- *
- * 保留的行为契约（重设计不改）：
- * - 现有提供商保持点击加载；Devin 首次可见时主动查询一次，不轮询；
- * - cacheGeneration 会话隔离 + request-id 去重（见 useQuotaBatchLoader）；
- * - 文件列表变化后按 provider 剪枝额度缓存（已删文件不残留）；
- * - useHeaderRefresh 单槽位：本页唯一注册者，全局刷新 = 重取文件列表。
+ * Quota Management page: provider roll-up summary cards + compact Ledger view
+ * (with live team-routing rank/headroom/actions) + classic Cards/Timeline toggle.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -22,12 +17,14 @@ import { readCardLayout, writeCardLayout, type CardLayout } from '@/components/u
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { useNow } from '@/hooks/useNow';
 import { useRevealGroup } from '@/hooks/motion';
-import { useAuthStore, useQuotaStore, useThemeStore } from '@/stores';
+import { useAuthStore, useNotificationStore, useQuotaStore, useThemeStore } from '@/stores';
 import type { AuthFileItem, ResolvedTheme } from '@/types';
 import { getQuotaCacheKey } from '@/utils/quota/identity';
 import { ProviderTabs } from '@/features/authFiles/components/ProviderTabs';
-import { QuotaHeader } from './components/QuotaHeader';
+import { QuotaHeader, type QuotaViewMode } from './components/QuotaHeader';
 import { QuotaCard } from './components/QuotaCard';
+import { QuotaLedger } from './components/QuotaLedger';
+import { QuotaSummaryGrid } from './components/QuotaSummaryGrid';
 import { QuotaTimeline } from './components/QuotaTimeline';
 import {
   CARD_ENTRANCE_BUDGET_MS,
@@ -60,22 +57,40 @@ import type { QuotaProviderType } from './providers/types';
 import { useDevinQuotaAutoLoad } from './providers/devin/useDevinQuotaAutoLoad';
 import { useQuotaActions } from './hooks/useQuotaActions';
 import { useQuotaBatchLoader } from './hooks/useQuotaBatchLoader';
+import { useTeamRouting } from './hooks/useTeamRouting';
+import { buildProviderSummaries, extractLedgerWindows } from './ledgerModel';
 import { readQuotaUiState, writeQuotaUiState } from './uiState';
 import styles from './QuotaPage.module.scss';
 
 const TAB_IDS: string[] = ['all', ...QUOTA_TAB_ORDER];
 const SKELETON_CARD_COUNT = 6;
+const QUOTA_VIEW_MODE_KEY = 'quotaPage.viewMode';
+const QUOTA_SHOW_EMAILS_KEY = 'quotaPage.showEmails';
 
-/**
- * Existing providers display filenames; Devin's card and timeline share an
- * identity-aware display label. Keep the filename fallback stable for memoization.
- */
 const displayNameFor = (name: string) => name;
 
+function readSavedViewMode(): QuotaViewMode {
+  try {
+    const val = window.localStorage.getItem(QUOTA_VIEW_MODE_KEY);
+    return val === 'cards' ? 'cards' : 'ledger';
+  } catch {
+    return 'ledger';
+  }
+}
+
+function readSavedShowEmails(): boolean {
+  try {
+    return window.localStorage.getItem(QUOTA_SHOW_EMAILS_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 export function QuotaPage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const resolvedTheme: ResolvedTheme = useThemeStore((state) => state.resolvedTheme);
+  const { showNotification } = useNotificationStore();
 
   const [files, setFiles] = useState<AuthFileItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -87,15 +102,26 @@ export function QuotaPage() {
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState('');
   const [layout, setLayout] = useState<CardLayout>(() => readCardLayout(QUOTA_CARD_LAYOUT_KEY));
-  // Compact cards the user opened to full size; not persisted.
+  const [viewMode, setViewMode] = useState<QuotaViewMode>(readSavedViewMode);
+  const [showEmails, setShowEmails] = useState<boolean>(readSavedShowEmails);
   const [expandedCards, setExpandedCards] = useState<ReadonlySet<string>>(() => new Set());
+  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const searchInputRef = useRef<HTMLInputElement>(null);
-  // 页头 + tabs 的入场级联（标题 → meta → 动作 → tabs，级差 70ms）
   const revealRef = useRevealGroup<HTMLDivElement>();
 
   const disableControls = connectionStatus !== 'connected';
+  const teamRouting = useTeamRouting(!disableControls);
 
-  /* ---------- 文件列表 ---------- */
+  const setKeyBusy = useCallback((key: string, busy: boolean) => {
+    setBusyKeys((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
+
+  /* ---------- File list ---------- */
 
   const sessionGeneration = useQuotaStore((state) => state.cacheGeneration);
   const [filesGeneration, setFilesGeneration] = useState<number | null>(null);
@@ -136,8 +162,7 @@ export function QuotaPage() {
     };
   }, [loadFiles]);
 
-  /* ---------- 额度缓存 ----------
-   * 排在归类/排序之前：「最快恢复优先」要读它算排序键。 */
+  /* ---------- Quota store ---------- */
 
   const antigravityQuota = useQuotaStore((state) => state.antigravityQuota);
   const claudeQuota = useQuotaStore((state) => state.claudeQuota);
@@ -181,16 +206,14 @@ export function QuotaPage() {
     [quotaByType]
   );
 
-  /* ---------- 归类 / 过滤 / 排序 / 分页 ---------- */
+  /* ---------- Classify / Filter / Sort / Paginate ---------- */
 
-  // 只在「最快恢复优先」下订阅分钟时钟。默认序下不门控的话，pageItems 每分钟
-  // 换一次身份，会反复空转下面那个「刷新全部」的 loading 下降沿 effect。
-  const tick = useNow(sortMode !== 'default');
+  const tick = useNow(sortMode !== 'default' || viewMode === 'ledger');
   const sortNow = sortMode === 'default' ? 0 : tick;
 
   const entries = useMemo(() => classifyQuotaFiles(files), [files]);
   const tabCounts = useMemo(() => buildTabCounts(entries), [entries]);
-  // Account-level settings span every page and tab, so count over all entries.
+
   const codexCreditOverageCounts = useMemo(
     () =>
       countCodexCreditOverageKeys(
@@ -198,10 +221,12 @@ export function QuotaPage() {
       ),
     [entries]
   );
+
   const filteredEntries = useMemo(
     () => filterEntriesBySearch(filterEntriesByTab(entries, tab), search),
     [entries, tab, search]
   );
+
   const handleSearchChange = useCallback((value: string) => {
     setSearch(value);
     setPage(1);
@@ -211,7 +236,7 @@ export function QuotaPage() {
     (entry: QuotaFileEntry) => nextRecoveryMs(entry.type, getQuota(entry), sortNow),
     [getQuota, sortNow]
   );
-  // 排序在分页之前：否则「最快恢复」只在当前页内成立。
+
   const sortedEntries = useMemo(
     () => sortQuotaEntries(filteredEntries, sortMode, resolveNextRecovery),
     [filteredEntries, sortMode, resolveNextRecovery]
@@ -239,6 +264,27 @@ export function QuotaPage() {
     writeCardLayout(QUOTA_CARD_LAYOUT_KEY, next);
   }, []);
 
+  const handleViewModeChange = useCallback((next: QuotaViewMode) => {
+    setViewMode(next);
+    try {
+      window.localStorage.setItem(QUOTA_VIEW_MODE_KEY, next);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleToggleShowEmails = useCallback(() => {
+    setShowEmails((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(QUOTA_SHOW_EMAILS_KEY, next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
   const toggleExpandedCard = useCallback((key: string) => {
     setExpandedCards((previous) => {
       const next = new Set(previous);
@@ -257,14 +303,35 @@ export function QuotaPage() {
     let loaded = 0;
     let attention = 0;
     entries.forEach((entry) => {
-      const status = quotaByType[entry.type][getQuotaCacheKey(entry.file)]?.status;
-      if (status === 'success') loaded += 1;
-      else if (status === 'error') attention += 1;
+      const cacheKey = getQuotaCacheKey(entry.file);
+      const q = quotaByType[entry.type][cacheKey];
+      const routing = teamRouting.byAccountId.get(entry.file.name) ?? teamRouting.byAccountId.get(cacheKey);
+      if (q?.status === 'success') {
+        loaded += 1;
+      } else if (q?.status === 'error') {
+        attention += 1;
+      } else if (extractLedgerWindows(entry, q, routing, t, tick, i18n.resolvedLanguage).length > 0) {
+        loaded += 1;
+      }
     });
     return { loadedCount: loaded, attentionCount: attention };
-  }, [entries, quotaByType]);
+  }, [entries, quotaByType, teamRouting.byAccountId, t, tick, i18n.resolvedLanguage]);
 
-  // 剪枝：文件列表落定后，各 provider 缓存只保留仍存在的凭证
+  const summaryCards = useMemo(
+    () =>
+      buildProviderSummaries(
+        entries,
+        getQuota,
+        teamRouting.byAccountId,
+        t,
+        tick,
+        i18n.resolvedLanguage,
+        showEmails
+      ),
+    [entries, getQuota, teamRouting.byAccountId, t, tick, i18n.resolvedLanguage, showEmails]
+  );
+
+  // Prune stale quota entries after file list settles.
   useEffect(() => {
     if (loading || error || filesGeneration !== sessionGeneration) return;
     const survivorsByType = new Map<QuotaProviderType, Set<string>>(
@@ -285,7 +352,7 @@ export function QuotaPage() {
     });
   }, [entries, error, filesGeneration, loading, sessionGeneration]);
 
-  /* ---------- 加载与操作 ---------- */
+  /* ---------- Actions ---------- */
 
   const { batchLoading, loadQuota } = useQuotaBatchLoader();
   const { resettingQuotaName, refreshQuota, resetQuota } = useQuotaActions(disableControls);
@@ -293,12 +360,14 @@ export function QuotaPage() {
   const pendingRefreshRef = useRef<number | null>(null);
   const prevLoadingRef = useRef(loading);
 
-  // 刷新全部：先重取文件列表，待其落定（loading 下降沿）再批量拉当前页额度
   const handleRefreshAll = useCallback(() => {
     if (disableControls) return;
     pendingRefreshRef.current = sessionGeneration;
     void loadFiles();
-  }, [disableControls, loadFiles, sessionGeneration]);
+    if (teamRouting.available) {
+      void teamRouting.refresh();
+    }
+  }, [disableControls, loadFiles, sessionGeneration, teamRouting]);
 
   useEffect(() => {
     const wasLoading = prevLoadingRef.current;
@@ -338,10 +407,95 @@ export function QuotaPage() {
 
   const canUseActions = !disableControls && !loading && filesGeneration === sessionGeneration;
 
-  /* ---------- 首屏卡片一次性级联入场 ----------
-   * 首批数据渲染后立即翻转 cardsAnimated；已挂载的卡片在挂载时捕获过自己的
-   * 延迟（QuotaCard 内 useState 初始化），后续切 tab/翻页/刷新新挂载的卡片
-   * 拿到 null —— 不重播。 */
+  const handleSingleRefresh = useCallback(
+    async (entry: QuotaFileEntry) => {
+      await refreshQuota(entry.file, QUOTA_ADAPTERS[entry.type]);
+      if (teamRouting.available) {
+        void teamRouting.fetchState();
+      }
+    },
+    [refreshQuota, teamRouting]
+  );
+
+  const handleToggleDisabled = useCallback(
+    async (entry: QuotaFileEntry) => {
+      const key = entry.file.name;
+      const nextDisabled = entry.file.disabled !== true;
+      const authIndex =
+        typeof entry.file.auth_index === 'string'
+          ? entry.file.auth_index
+          : typeof entry.file.authIndex === 'string'
+            ? entry.file.authIndex
+            : undefined;
+      setKeyBusy(key, true);
+      try {
+        await authFilesApi.setStatus(key, nextDisabled, authIndex);
+        showNotification(nextDisabled ? `Paused ${key}` : `Enabled ${key}`, 'success');
+        await loadFiles();
+        if (teamRouting.available) {
+          await teamRouting.fetchState();
+        }
+      } catch (err: unknown) {
+        showNotification(err instanceof Error ? err.message : 'Failed to update status', 'error');
+      } finally {
+        setKeyBusy(key, false);
+      }
+    },
+    [loadFiles, setKeyBusy, showNotification, teamRouting]
+  );
+
+  const handleClearCooldown = useCallback(
+    async (entry: QuotaFileEntry) => {
+      const key = entry.file.name;
+      const authIndex =
+        typeof entry.file.auth_index === 'string'
+          ? entry.file.auth_index
+          : typeof entry.file.authIndex === 'string'
+            ? entry.file.authIndex
+            : '';
+      if (!authIndex) return;
+      setKeyBusy(key, true);
+      try {
+        await authFilesApi.resetCooldown(authIndex);
+        showNotification(`Cleared cooldown for ${key}`, 'success');
+        await loadFiles();
+        if (teamRouting.available) {
+          await teamRouting.fetchState();
+        }
+      } catch (err: unknown) {
+        showNotification(err instanceof Error ? err.message : 'Failed to clear cooldown', 'error');
+      } finally {
+        setKeyBusy(key, false);
+      }
+    },
+    [loadFiles, setKeyBusy, showNotification, teamRouting]
+  );
+
+  const handleAdjustPriority = useCallback(
+    async (entry: QuotaFileEntry, nextPriority: number) => {
+      const key = entry.file.name;
+      setKeyBusy(key, true);
+      try {
+        if (teamRouting.available) {
+          const ok = await teamRouting.setAccountPriority(key, nextPriority);
+          if (!ok) throw new Error('Failed to update Team Routing priority');
+        }
+        await authFilesApi.patchFields(key, { priority: nextPriority });
+        showNotification(
+          `Priority set to ${nextPriority > 0 ? `+${nextPriority}` : nextPriority}`,
+          'success'
+        );
+        await loadFiles();
+      } catch (err: unknown) {
+        showNotification(err instanceof Error ? err.message : 'Failed to update priority', 'error');
+      } finally {
+        setKeyBusy(key, false);
+      }
+    },
+    [loadFiles, setKeyBusy, showNotification, teamRouting]
+  );
+
+  /* ---------- Entrance cascade ---------- */
 
   const [cardsAnimated, setCardsAnimated] = useState(false);
   const enableCardEntrance = !cardsAnimated && !loading && pageItems.length > 0;
@@ -356,7 +510,7 @@ export function QuotaPage() {
     return Math.round((index / (pageItems.length - 1)) * CARD_ENTRANCE_BUDGET_MS);
   };
 
-  /* ---------- 渲染 ---------- */
+  /* ---------- Render ---------- */
 
   const cardKey = (entry: QuotaFileEntry) => `${entry.type}:${getQuotaCacheKey(entry.file)}`;
   const renderCard = (entry: QuotaFileEntry, index: number) => {
@@ -377,7 +531,7 @@ export function QuotaPage() {
         }
         glance={layout === 'compact' ? !expandedCards.has(key) : undefined}
         onToggleGlance={() => toggleExpandedCard(key)}
-        onRefresh={() => void refreshQuota(entry.file, QUOTA_ADAPTERS[entry.type])}
+        onRefresh={() => void handleSingleRefresh(entry)}
         onReset={() => resetQuota(entry.file, QUOTA_ADAPTERS[entry.type])}
       />
     );
@@ -391,13 +545,17 @@ export function QuotaPage() {
         totalCount={entries.length}
         loadedCount={loadedCount}
         attentionCount={attentionCount}
-        refreshing={loading || batchLoading}
+        refreshing={loading || batchLoading || teamRouting.loading}
         disableControls={disableControls}
+        showEmails={showEmails}
+        viewMode={viewMode}
+        teamRoutingActive={teamRouting.available}
+        onToggleShowEmails={handleToggleShowEmails}
+        onViewModeChange={handleViewModeChange}
         onRefreshAll={handleRefreshAll}
       />
 
       <section className={styles.workbench}>
-        {/* 提供商导航与搜索工具栏分层，避免不同控件争夺视觉焦点。 */}
         <div className={styles.tabsRow} data-reveal>
           <ProviderTabs
             types={TAB_IDS}
@@ -407,6 +565,15 @@ export function QuotaPage() {
             onChange={handleTabChange}
           />
         </div>
+
+        {!loading && summaryCards.length > 0 && (
+          <QuotaSummaryGrid
+            cards={summaryCards}
+            activeTab={tab}
+            resolvedTheme={resolvedTheme}
+            onSelectProvider={handleTabChange}
+          />
+        )}
 
         <div className={styles.toolbar}>
           <div className={styles.search}>
@@ -445,7 +612,9 @@ export function QuotaPage() {
                 size="sm"
               />
             </div>
-            <CardLayoutSwitch value={layout} onChange={handleLayoutChange} />
+            {viewMode === 'cards' && (
+              <CardLayoutSwitch value={layout} onChange={handleLayoutChange} />
+            )}
           </div>
         </div>
 
@@ -489,8 +658,24 @@ export function QuotaPage() {
               )
             }
           />
+        ) : viewMode === 'ledger' ? (
+          <QuotaLedger
+            entries={pageItems}
+            getQuota={getQuota}
+            routingById={teamRouting.byAccountId}
+            teamRoutingAvailable={teamRouting.available}
+            resolvedTheme={resolvedTheme}
+            showEmails={showEmails}
+            canAct={canUseActions}
+            busyKeys={busyKeys}
+            onRefresh={(entry) => void handleSingleRefresh(entry)}
+            onToggleDisabled={(entry) => void handleToggleDisabled(entry)}
+            onClearCooldown={(entry) => void handleClearCooldown(entry)}
+            onAdjustPriority={(entry, nextPriority) =>
+              void handleAdjustPriority(entry, nextPriority)
+            }
+          />
         ) : (
-          // One container for every layout, so switching layouts never remounts the cards.
           <StackedColumns
             stacked={layout !== 'even'}
             className={layout === 'even' ? styles.grid : undefined}
@@ -531,13 +716,14 @@ export function QuotaPage() {
           </div>
         )}
 
-        {/* 时间线只比较当前页凭证，避免大量凭证一次性生成无界泳道。 */}
-        <QuotaTimeline
-          entries={pageItems}
-          quotaFor={getQuota}
-          displayNameFor={displayNameFor}
-          resolvedTheme={resolvedTheme}
-        />
+        {viewMode === 'cards' && (
+          <QuotaTimeline
+            entries={pageItems}
+            quotaFor={getQuota}
+            displayNameFor={displayNameFor}
+            resolvedTheme={resolvedTheme}
+          />
+        )}
       </section>
     </div>
   );
